@@ -16,16 +16,18 @@ export const TranscriptionFormatting: React.FC<TranscriptionFormattingProps> =
     return (
       <>
         <ToggleSwitch
-          checked={getSetting("remove_filler_sounds") ?? true}
-          onChange={(enabled) => updateSetting("remove_filler_sounds", enabled)}
-          isUpdating={isUpdating("remove_filler_sounds")}
+          checked={getSetting("filler_word_removal_enabled") ?? true}
+          onChange={(enabled) =>
+            updateSetting("filler_word_removal_enabled", enabled)
+          }
+          isUpdating={isUpdating("filler_word_removal_enabled")}
           label={t("settings.advanced.removeFillerSounds.label")}
           description={t("settings.advanced.removeFillerSounds.description")}
           descriptionMode={descriptionMode}
           grouped={grouped}
         />
         <ToggleSwitch
-          checked={getSetting("lowercase_first_letter") ?? true}
+          checked={getSetting("lowercase_first_letter") ?? false}
           onChange={(enabled) =>
             updateSetting("lowercase_first_letter", enabled)
           }
@@ -36,7 +38,7 @@ export const TranscriptionFormatting: React.FC<TranscriptionFormattingProps> =
           grouped={grouped}
         />
         <ToggleSwitch
-          checked={getSetting("remove_trailing_period") ?? true}
+          checked={getSetting("remove_trailing_period") ?? false}
           onChange={(enabled) =>
             updateSetting("remove_trailing_period", enabled)
           }

@@ -1,8 +1,9 @@
 use crate::input;
+use crate::notices::Notice;
 use crate::settings;
 use crate::settings::{OverlayPosition, OverlayStyle};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 
 #[cfg(not(target_os = "macos"))]
@@ -18,10 +19,10 @@ use tauri::WebviewUrl;
 use tauri_nspanel::{tauri_panel, CollectionBehavior, PanelBuilder, PanelLevel, StyleMask};
 
 #[cfg(target_os = "linux")]
-use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use crate::utils;
 
 #[cfg(target_os = "linux")]
-use std::env;
+use gtk_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
 #[cfg(target_os = "macos")]
 tauri_panel! {
@@ -43,15 +44,39 @@ tauri_panel! {
 // the fixed dimensions used by the pre-0.9 recording indicator.
 const OVERLAY_WIDTH: f64 = 172.0;
 const OVERLAY_HEIGHT: f64 = 36.0;
+const OVERLAY_NOTICE_WIDTH: f64 = 266.0;
+const OVERLAY_NOTICE_HEIGHT: f64 = 50.0;
 
 // Actual is 394x118, just a little extra
 const OVERLAY_STREAM_WIDTH: f64 = 400.0;
 const OVERLAY_STREAM_HEIGHT: f64 = 120.0;
 
+const NOTICE_STATE: &str = "notice";
+const LIVE_NOTICE_STATE: &str = "live_notice";
+
+/// How long a notice holds before the overlay fades it.
+const NOTICE_HOLD: Duration = Duration::from_secs(4);
+
+fn is_live_state(state: &str) -> bool {
+    state == "streaming" || state == LIVE_NOTICE_STATE
+}
+
+/// The notice form that matches the session it replaces, so the window never
+/// changes size for one. A notice with no session gets the compact form.
+fn notice_state(session_is_live: bool) -> &'static str {
+    if session_is_live {
+        LIVE_NOTICE_STATE
+    } else {
+        NOTICE_STATE
+    }
+}
+
 /// Overlay window size (logical) for a given UI state.
 fn overlay_dimensions(state: &str) -> (f64, f64) {
-    if state == "streaming" {
+    if is_live_state(state) {
         (OVERLAY_STREAM_WIDTH, OVERLAY_STREAM_HEIGHT)
+    } else if state == NOTICE_STATE {
+        (OVERLAY_NOTICE_WIDTH, OVERLAY_NOTICE_HEIGHT)
     } else {
         (OVERLAY_WIDTH, OVERLAY_HEIGHT)
     }
@@ -71,47 +96,50 @@ const OVERLAY_BOTTOM_OFFSET: f64 = 15.0;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 const OVERLAY_BOTTOM_OFFSET: f64 = 40.0;
 
+/// Configures the edge and offset of a GTK layer surface. gtk-layer-shell
+/// commits anchor and margin changes itself, including while the surface is
+/// mapped, so changing position does not require a manual hide/show cycle.
 #[cfg(target_os = "linux")]
-fn update_gtk_layer_shell_anchors(overlay_window: &tauri::webview::WebviewWindow) {
-    let window_clone = overlay_window.clone();
-    let _ = overlay_window.run_on_main_thread(move || {
-        // Try to get the GTK window from the Tauri webview
-        if let Ok(gtk_window) = window_clone.gtk_window() {
-            let settings = settings::get_settings(window_clone.app_handle());
-            match settings.overlay_position {
-                OverlayPosition::Top => {
-                    gtk_window.set_anchor(Edge::Top, true);
-                    gtk_window.set_anchor(Edge::Bottom, false);
-                }
-                OverlayPosition::Bottom => {
-                    gtk_window.set_anchor(Edge::Bottom, true);
-                    gtk_window.set_anchor(Edge::Top, false);
-                }
-            }
-        }
-    });
+fn configure_layer_shell_position(gtk_window: &gtk::ApplicationWindow, position: OverlayPosition) {
+    let (edge, opposite_edge, margin) = match position {
+        OverlayPosition::Top => (Edge::Top, Edge::Bottom, OVERLAY_TOP_OFFSET),
+        OverlayPosition::Bottom => (Edge::Bottom, Edge::Top, OVERLAY_BOTTOM_OFFSET),
+    };
+
+    gtk_window.set_anchor(edge, true);
+    gtk_window.set_anchor(opposite_edge, false);
+    gtk_window.set_layer_shell_margin(edge, margin.round() as i32);
+    gtk_window.set_layer_shell_margin(opposite_edge, 0);
 }
 
-/// Returns true when the environment variable is set to a truthy value
-/// (e.g. "1", "true", "yes", "on").
-/// "0", "false", "no", "off" and empty string are treated as falsy (case-insensitive).
-/// Returns false when the variable is not set.
+/// Configures a GTK layer surface before it is shown.
+///
+/// Tauri's normal `set_size` path calls `gtk_window_resize`, but layer surfaces
+/// derive their dimensions from GTK's size request. gtk-layer-shell documents
+/// the `set_size_request` + `resize(1, 1)` sequence for forcing a new size.
 #[cfg(target_os = "linux")]
-fn env_flag_enabled(name: &str) -> bool {
-    match env::var(name) {
-        Ok(v) => !matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "false" | "no" | "off"
-        ),
-        Err(_) => false,
-    }
+fn configure_layer_shell_surface(
+    gtk_window: &gtk::ApplicationWindow,
+    position: OverlayPosition,
+    width: f64,
+    height: f64,
+) {
+    use gtk::prelude::{GtkWindowExt, WidgetExt};
+
+    configure_layer_shell_position(gtk_window, position);
+
+    gtk_window.set_size_request(
+        width.round().max(1.0) as i32,
+        height.round().max(1.0) as i32,
+    );
+    gtk_window.resize(1, 1);
 }
 
 /// Initializes GTK layer shell for Linux overlay window
 /// Returns true if layer shell was successfully initialized, false otherwise
 #[cfg(target_os = "linux")]
 fn init_gtk_layer_shell(overlay_window: &tauri::webview::WebviewWindow) -> bool {
-    if env_flag_enabled("HANDY_NO_GTK_LAYER_SHELL") {
+    if utils::env_flag_enabled("HANDY_NO_GTK_LAYER_SHELL") {
         debug!("Skipping GTK layer shell init (HANDY_NO_GTK_LAYER_SHELL is enabled)");
         return false;
     }
@@ -122,15 +150,17 @@ fn init_gtk_layer_shell(overlay_window: &tauri::webview::WebviewWindow) -> bool 
 
     // Try to get the GTK window from the Tauri webview
     if let Ok(gtk_window) = overlay_window.gtk_window() {
-        // Initialize layer shell
         gtk_window.init_layer_shell();
         gtk_window.set_layer(Layer::Overlay);
         gtk_window.set_keyboard_mode(KeyboardMode::None);
         gtk_window.set_exclusive_zone(0);
 
-        update_gtk_layer_shell_anchors(overlay_window);
+        let overlay_position = settings::get_settings(overlay_window.app_handle()).overlay_position;
+        configure_layer_shell_surface(&gtk_window, overlay_position, OVERLAY_WIDTH, OVERLAY_HEIGHT);
 
-        return true;
+        let initialized = gtk_window.is_layer_window();
+        LAYER_SHELL_ACTIVE.store(initialized, Ordering::SeqCst);
+        return initialized;
     }
     false
 }
@@ -279,6 +309,18 @@ fn current_overlay_logical_size(window: &tauri::webview::WebviewWindow) -> Optio
 #[cfg(target_os = "windows")]
 static WINDOWS_OVERLAY_IS_STREAMING: AtomicBool = AtomicBool::new(false);
 
+/// Windows accessibility text size (Settings > Accessibility > Text size), a
+/// separate axis from display scaling that WebView2 applies as a document zoom.
+#[cfg(target_os = "windows")]
+fn windows_text_scale_factor() -> f64 {
+    // Absent until the user moves the slider off 100%; stored as a percentage.
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Accessibility")
+        .and_then(|key| key.get_value::<u32, _>("TextScaleFactor"))
+        .map(|percent| (percent as f64 / 100.0).clamp(1.0, 2.25))
+        .unwrap_or(1.0)
+}
+
 /// Overlay rectangle in the destination monitor's physical pixels, so nothing
 /// is converted through the window's previous-monitor DPI.
 #[cfg(target_os = "windows")]
@@ -286,12 +328,16 @@ fn windows_overlay_bounds(
     monitor_position: PhysicalPosition<i32>,
     monitor_size: PhysicalSize<u32>,
     scale: f64,
+    text_scale: f64,
     logical_width: f64,
     logical_height: f64,
     overlay_position: OverlayPosition,
 ) -> (i32, i32, i32, i32) {
-    let width = (logical_width * scale).round().max(1.0) as i32;
-    let height = (logical_height * scale).round().max(1.0) as i32;
+    // Grow the window with the text scale; offsets stay DPI-only since the
+    // card sits flush against the window's screen-edge side.
+    let content_scale = scale * text_scale;
+    let width = (logical_width * content_scale).round().max(1.0) as i32;
+    let height = (logical_height * content_scale).round().max(1.0) as i32;
     let x = (monitor_position.x as f64 + (monitor_size.width as f64 - width as f64) / 2.0).round()
         as i32;
     let y = match overlay_position {
@@ -320,10 +366,12 @@ fn place_windows_overlay(
 
     let monitor = get_monitor_with_cursor(app_handle)
         .ok_or_else(|| "failed to determine the monitor containing the cursor".to_string())?;
+    let text_scale = windows_text_scale_factor();
     let (x, y, width, height) = windows_overlay_bounds(
         *monitor.position(),
         *monitor.size(),
         monitor.scale_factor(),
+        text_scale,
         logical_width,
         logical_height,
         settings::get_settings(app_handle).overlay_position,
@@ -346,12 +394,13 @@ fn place_windows_overlay(
     }
 
     log::debug!(
-        "windows overlay bounds: x={} y={} width={} height={} scale={}",
+        "windows overlay bounds: x={} y={} width={} height={} scale={} text_scale={}",
         x,
         y,
         width,
         height,
-        monitor.scale_factor()
+        monitor.scale_factor(),
+        text_scale
     );
     Ok(())
 }
@@ -370,6 +419,17 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
         }
     }
 
+    // On X11 the overlay must stay resizable. tao turns resizing off on the
+    // first map, and GTK then sizes a non-resizable window to its content's
+    // natural size, which WebKitWebView reports as 200px tall. The window
+    // grew past the 50px its position was computed for, and the card, anchored
+    // to the window's bottom edge, was drawn below the screen (#1950). The
+    // window has no decorations, so this offers the user nothing new.
+    #[cfg(target_os = "linux")]
+    let resizable = !utils::is_wayland();
+    #[cfg(not(target_os = "linux"))]
+    let resizable = false;
+
     // Position starts unset — update_overlay_position() sets the correct
     // LogicalPosition before the overlay is shown.
     let mut builder = WebviewWindowBuilder::new(
@@ -378,7 +438,7 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
         tauri::WebviewUrl::App("src/overlay/index.html".into()),
     )
     .title("Recording")
-    .resizable(false)
+    .resizable(resizable)
     .inner_size(OVERLAY_WIDTH, OVERLAY_HEIGHT)
     .shadow(false)
     .maximizable(false)
@@ -407,6 +467,11 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
                     debug!("GTK layer shell initialized for overlay window");
                 } else {
                     debug!("GTK layer shell not available, falling back to regular window");
+                    // X11 fallback: otherwise the WM activates the overlay on map and steals focus (#2316)
+                    if let Ok(gtk_window) = window.gtk_window() {
+                        use gtk::prelude::GtkWindowExt;
+                        gtk_window.set_focus_on_map(false);
+                    }
                 }
             }
 
@@ -458,71 +523,129 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
 
 fn show_overlay_state(app_handle: &AppHandle, state: &str) {
     // Whether the overlay shows at all is governed by overlay_style; position
-    // only chooses Top vs Bottom placement.
+    // only chooses Top vs Bottom placement. Checked here (off the main thread)
+    // so the common overlay-disabled case never pays for a main-thread hop.
     let settings = settings::get_settings(app_handle);
     if settings.overlay_style == OverlayStyle::None {
         return;
     }
+    OVERLAY_SESSION_SHOWING.store(true, Ordering::SeqCst);
+    OVERLAY_SESSION_LIVE.store(is_live_state(state), Ordering::SeqCst);
 
+    // The rest queries monitors and the cursor and mutates window geometry. On
+    // Linux the monitor/cursor lookups hit GDK/Xlib on the process's shared X11
+    // connection, which is only safe from the GTK main thread — running them on
+    // a background thread corrupts the connection and hard-crashes the app
+    // (issue #227). Hop to the main thread on every platform to keep the
+    // geometry path uniform (a no-op cost on Windows, and it also keeps macOS's
+    // NSScreen access main-thread-correct). run_on_main_thread runs the closure
+    // inline when already on the main thread, so this never deadlocks.
+    let handle = app_handle.clone();
+    let state = state.to_string();
+    let _ = app_handle.run_on_main_thread(move || show_overlay_state_on_main(&handle, &state));
+}
+
+fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
     // Size the overlay for this state (compact vs. streaming), then position it.
     let (width, height) = overlay_dimensions(state);
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
+        // Invalidate any delayed hide still in flight from a previous session
+        // (see `hide_recording_overlay`).
+        OVERLAY_SHOW_GENERATION.fetch_add(1, Ordering::SeqCst);
+
         #[cfg(target_os = "linux")]
-        update_gtk_layer_shell_anchors(&overlay_window);
-
-        let size_started = std::time::Instant::now();
-        #[cfg(not(target_os = "windows"))]
-        let _ = overlay_window.set_size(tauri::Size::Logical(tauri::LogicalSize { width, height }));
-        #[cfg(target_os = "windows")]
-        WINDOWS_OVERLAY_IS_STREAMING.store(state == "streaming", Ordering::Relaxed);
-        let size_elapsed = size_started.elapsed();
-
-        let pos_started = std::time::Instant::now();
-        #[cfg(not(target_os = "windows"))]
-        let set_pos_elapsed =
-            if let Some((x, y)) = calculate_overlay_position(app_handle, width, height) {
-                let set_pos_started = std::time::Instant::now();
-                let _ = overlay_window
-                    .set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
-                set_pos_started.elapsed()
-            } else {
-                std::time::Duration::ZERO
-            };
-        #[cfg(target_os = "windows")]
-        let set_pos_elapsed = {
-            let set_pos_started = std::time::Instant::now();
-            if let Err(error) = place_windows_overlay(app_handle, &overlay_window, width, height) {
-                log::error!("Failed to place recording overlay: {error}");
+        let shown_with_layer_shell = if LAYER_SHELL_ACTIVE.load(Ordering::SeqCst) {
+            let position = settings::get_settings(app_handle).overlay_position;
+            match overlay_window.gtk_window() {
+                Ok(gtk_window) => {
+                    configure_layer_shell_surface(&gtk_window, position, width, height)
+                }
+                Err(error) => log::error!("Failed to access GTK overlay window: {error}"),
             }
-            set_pos_started.elapsed()
+            let _ = overlay_window.show();
+            true
+        } else {
+            false
         };
-        let pos_calc_elapsed = pos_started.elapsed() - set_pos_elapsed;
+        #[cfg(not(target_os = "linux"))]
+        let shown_with_layer_shell = false;
 
-        let show_started = std::time::Instant::now();
-        let _ = overlay_window.show();
-        let show_elapsed = show_started.elapsed();
+        if !shown_with_layer_shell {
+            let size_started = std::time::Instant::now();
+            #[cfg(not(target_os = "windows"))]
+            let _ =
+                overlay_window.set_size(tauri::Size::Logical(tauri::LogicalSize { width, height }));
+            #[cfg(target_os = "windows")]
+            WINDOWS_OVERLAY_IS_STREAMING.store(is_live_state(state), Ordering::Relaxed);
+            let size_elapsed = size_started.elapsed();
 
-        // On Windows, aggressively re-assert "topmost" in the native Z-order after showing
-        #[cfg(target_os = "windows")]
-        force_overlay_topmost(&overlay_window);
+            let pos_started = std::time::Instant::now();
+            #[cfg(not(target_os = "windows"))]
+            let set_pos_elapsed =
+                if let Some((x, y)) = calculate_overlay_position(app_handle, width, height) {
+                    let set_pos_started = std::time::Instant::now();
+                    let _ = overlay_window
+                        .set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
+                    set_pos_started.elapsed()
+                } else {
+                    std::time::Duration::ZERO
+                };
+            #[cfg(target_os = "windows")]
+            let set_pos_elapsed = {
+                let set_pos_started = std::time::Instant::now();
+                if let Err(error) =
+                    place_windows_overlay(app_handle, &overlay_window, width, height)
+                {
+                    log::error!("Failed to place recording overlay: {error}");
+                }
+                set_pos_started.elapsed()
+            };
+            let pos_calc_elapsed = pos_started.elapsed() - set_pos_elapsed;
 
-        // Re-assert bounds after show(): the pre-show move crosses the DPI
-        // boundary, and tao's WM_DPICHANGED reflow clobbers the first placement.
-        #[cfg(target_os = "windows")]
-        if let Err(error) = place_windows_overlay(app_handle, &overlay_window, width, height) {
-            log::error!("Failed to re-assert recording overlay position: {error}");
+            let show_started = std::time::Instant::now();
+            let _ = overlay_window.show();
+            let show_elapsed = show_started.elapsed();
+
+            // On Windows, aggressively re-assert "topmost" in the native Z-order after showing
+            #[cfg(target_os = "windows")]
+            force_overlay_topmost(&overlay_window);
+
+            // Re-assert bounds after show(): the pre-show move crosses the DPI
+            // boundary, and tao's WM_DPICHANGED reflow clobbers the first placement.
+            #[cfg(target_os = "windows")]
+            if let Err(error) = place_windows_overlay(app_handle, &overlay_window, width, height) {
+                log::error!("Failed to re-assert recording overlay position: {error}");
+            }
+
+            log::debug!(
+                "overlay '{}': set_size={:?} pos_calc={:?} set_pos={:?} show={:?}",
+                state,
+                size_elapsed,
+                pos_calc_elapsed,
+                set_pos_elapsed,
+                show_elapsed
+            );
         }
 
         let _ = overlay_window.emit("show-overlay", state);
-        log::debug!(
-            "overlay '{}': set_size={:?} pos_calc={:?} set_pos={:?} show={:?}",
-            state,
-            size_elapsed,
-            pos_calc_elapsed,
-            set_pos_elapsed,
-            show_elapsed
-        );
     }
+}
+
+/// Notify the visible recording overlay that the input stream has delivered its
+/// first sample chunk. Audio feedback uses the same backend readiness signal,
+/// but this targeted event is skipped when overlays are disabled.
+pub fn emit_recording_ready(app_handle: &AppHandle) {
+    if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+
+    // Showing the overlay is also queued onto the main thread. Queue readiness
+    // there as well so a very fast always-on stream cannot overtake show-overlay
+    // and then get reset back to the arming state by the frontend.
+    let handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || {
+        let _ = handle.emit_to("recording_overlay", "recording-ready", ());
+    });
 }
 
 /// Shows the recording overlay window with fade-in animation
@@ -545,12 +668,65 @@ pub fn show_processing_overlay(app_handle: &AppHandle) {
     show_overlay_state(app_handle, "processing");
 }
 
+/// Shows `notice` in place of the session's overlay and fades it after
+/// [`NOTICE_HOLD`] unless something newer has shown. With the overlay off, it
+/// still hides the session's overlay in case the setting changed mid-session.
+pub fn show_overlay_notice(app_handle: &AppHandle, notice: &Notice) {
+    if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
+        hide_recording_overlay(app_handle);
+        return;
+    }
+    OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
+
+    let state = notice_state(OVERLAY_SESSION_LIVE.load(Ordering::SeqCst));
+    let handle = app_handle.clone();
+    let notice = notice.clone();
+    // On the main thread for the same reason as show_overlay_state.
+    let _ = app_handle.run_on_main_thread(move || {
+        let _ = handle.emit_to("recording_overlay", "overlay-notice", notice);
+        show_overlay_state_on_main(&handle, state);
+
+        let generation = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
+        OVERLAY_NOTICE_GENERATION.store(generation, Ordering::SeqCst);
+        std::thread::spawn(move || {
+            std::thread::sleep(NOTICE_HOLD);
+            if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) == generation {
+                hide_recording_overlay(&handle);
+            }
+        });
+    });
+}
+
+/// Hides the notice early, unless a new session has replaced it.
+pub fn dismiss_overlay_notice(app_handle: &AppHandle) {
+    let shown = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
+    if OVERLAY_NOTICE_GENERATION.load(Ordering::SeqCst) == shown {
+        hide_recording_overlay(app_handle);
+    }
+}
+
+pub fn is_session_showing() -> bool {
+    OVERLAY_SESSION_SHOWING.load(Ordering::SeqCst)
+}
+
 /// Updates the overlay window position based on current settings
 pub fn update_overlay_position(app_handle: &AppHandle) {
+    // Positioning queries monitors/cursor (GDK/Xlib on Linux) and moves the
+    // window, so it must run on the main thread — see show_overlay_state.
+    let handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || update_overlay_position_on_main(&handle));
+}
+
+fn update_overlay_position_on_main(app_handle: &AppHandle) {
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
         #[cfg(target_os = "linux")]
-        {
-            update_gtk_layer_shell_anchors(&overlay_window);
+        if LAYER_SHELL_ACTIVE.load(Ordering::SeqCst) {
+            let position = settings::get_settings(app_handle).overlay_position;
+            match overlay_window.gtk_window() {
+                Ok(gtk_window) => configure_layer_shell_position(&gtk_window, position),
+                Err(error) => log::error!("Failed to access GTK overlay window: {error}"),
+            }
+            return;
         }
 
         #[cfg(target_os = "windows")]
@@ -580,17 +756,46 @@ pub fn update_overlay_position(app_handle: &AppHandle) {
     }
 }
 
+/// Generation counter bumped every time the overlay is shown. The delayed
+/// `hide()` below only unmaps the window if no show happened after it was
+/// scheduled, so a hide left over from a finished transcription can never
+/// take down the overlay of a session that started in the meantime — e.g. a
+/// press the coordinator remembered while the pipeline was busy and started
+/// the instant it drained, well inside the 300 ms hide delay.
+static OVERLAY_SHOW_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// The show generation of the latest notice; it's on screen while this matches
+/// `OVERLAY_SHOW_GENERATION`.
+static OVERLAY_NOTICE_GENERATION: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Set while the overlay shows a recording or transcribing session.
+static OVERLAY_SESSION_SHOWING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the overlay's current session uses the Live window. The style alone
+/// can't say: a model that doesn't stream gets the compact pill under Live too.
+static OVERLAY_SESSION_LIVE: AtomicBool = AtomicBool::new(false);
+
 /// Hides the recording overlay window with fade-out animation
 pub fn hide_recording_overlay(app_handle: &AppHandle) {
+    OVERLAY_SESSION_SHOWING.store(false, Ordering::SeqCst);
+    OVERLAY_SESSION_LIVE.store(false, Ordering::SeqCst);
     // Always hide the overlay regardless of settings - if setting was changed while recording,
     // we still want to hide it properly
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
+        // Snapshot before doing anything observable, so any show that lands
+        // after this point invalidates the delayed hide below.
+        let scheduled_at = OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst);
         // Emit event to trigger fade-out animation
         let _ = overlay_window.emit("hide-overlay", ());
-        // Hide the window after a short delay to allow animation to complete
+        // Hide the window after a short delay to allow animation to complete,
+        // unless a newer session has shown the overlay again by then.
         let window_clone = overlay_window.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(300));
+            if OVERLAY_SHOW_GENERATION.load(Ordering::SeqCst) != scheduled_at {
+                log::debug!("Skipping stale overlay hide: a newer session is showing the overlay");
+                return;
+            }
             let _ = window_clone.hide();
         });
     }
@@ -601,6 +806,11 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
 // Defaults to false so the audio path doesn't emit until lib.rs::setup
 // populates the cache from initial settings.
 static OVERLAY_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Tracks whether gtk-layer-shell was successfully initialized (Linux only).
+/// Used to skip layer-shell calls when the window is a regular fallback.
+#[cfg(target_os = "linux")]
+static LAYER_SHELL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Update the cached overlay-enabled flag. Called from `lib.rs` at
 /// startup after settings load, and from `change_overlay_style_setting`
@@ -653,6 +863,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_notice_keeps_the_size_of_its_session() {
+        for (session, live) in [("streaming", true)] {
+            assert_eq!(
+                overlay_dimensions(notice_state(is_live_state(session))),
+                overlay_dimensions(session)
+            );
+            assert_eq!(is_live_state(session), live);
+        }
+        assert_eq!(
+            overlay_dimensions(NOTICE_STATE),
+            (OVERLAY_NOTICE_WIDTH, OVERLAY_NOTICE_HEIGHT)
+        );
+    }
+
+    #[test]
     fn monitor_hit_test_uses_half_open_physical_bounds() {
         let position = PhysicalPosition::new(-2560, -200);
         let size = PhysicalSize::new(2560, 1440);
@@ -701,6 +926,7 @@ mod tests {
                 monitor_position,
                 monitor_size,
                 1.5,
+                1.0,
                 OVERLAY_WIDTH,
                 OVERLAY_HEIGHT,
                 OverlayPosition::Bottom,
@@ -712,6 +938,7 @@ mod tests {
                 monitor_position,
                 monitor_size,
                 1.5,
+                1.0,
                 OVERLAY_WIDTH,
                 OVERLAY_HEIGHT,
                 OverlayPosition::Top,
@@ -728,11 +955,45 @@ mod tests {
                 PhysicalPosition::new(-2560, -200),
                 PhysicalSize::new(2560, 1440),
                 1.25,
+                1.0,
                 OVERLAY_STREAM_WIDTH,
                 OVERLAY_STREAM_HEIGHT,
                 OverlayPosition::Bottom,
             ),
             (-1530, 1040, 500, 150)
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_overlay_bounds_grow_with_text_scale_without_moving_the_anchored_edge() {
+        let monitor_position = PhysicalPosition::new(-2560, -200);
+        let monitor_size = PhysicalSize::new(2560, 1440);
+
+        let (x, y, width, height) = windows_overlay_bounds(
+            monitor_position,
+            monitor_size,
+            1.25,
+            1.1,
+            OVERLAY_STREAM_WIDTH,
+            OVERLAY_STREAM_HEIGHT,
+            OverlayPosition::Bottom,
+        );
+        // 400x120 logical at 1.25 DPI x 1.1 text, still centered horizontally.
+        assert_eq!((x, y, width, height), (-1555, 1025, 550, 165));
+        // Bottom edge unchanged from the 1.0 case above (1040 + 150).
+        assert_eq!(y + height, 1190);
+
+        let (_, top_y, _, _) = windows_overlay_bounds(
+            monitor_position,
+            monitor_size,
+            1.25,
+            1.1,
+            OVERLAY_STREAM_WIDTH,
+            OVERLAY_STREAM_HEIGHT,
+            OverlayPosition::Top,
+        );
+        // Top offset rides the DPI scale alone, so the top edge doesn't move.
+        assert_eq!(top_y, -195);
     }
 }

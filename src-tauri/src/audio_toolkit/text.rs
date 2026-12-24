@@ -266,6 +266,58 @@ fn extract_punctuation(word: &str) -> (&str, &str) {
     (prefix, suffix)
 }
 
+/// Evidence for the language of the text being cleaned.
+///
+/// This intentionally describes the transcription output, not Handy's UI
+/// language. Unknown output languages fail closed: built-in filler removal is
+/// skipped rather than applying a language profile speculatively.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputLanguageEvidence {
+    UserSelected(String),
+    ModelConstrained(String),
+    /// The transcription model itself identified the language (audio-based
+    /// LID, e.g. Whisper in auto mode).
+    ModelDetected(String),
+    /// Handy's spoken-language detector picked it, and the model ran with it.
+    Detected(String),
+    /// Detected from the transcribed text with high confidence, constrained to
+    /// the model's supported languages. Weakest accepted evidence.
+    TextDetected(String),
+    TranslatedToEnglish,
+    Unknown,
+}
+
+impl OutputLanguageEvidence {
+    pub(crate) fn language(&self) -> Option<&str> {
+        match self {
+            Self::UserSelected(language)
+            | Self::ModelConstrained(language)
+            | Self::ModelDetected(language)
+            | Self::Detected(language)
+            | Self::TextDetected(language) => Some(language),
+            Self::TranslatedToEnglish => Some("en"),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Filler tokens that are not lexical words in any language Handy's models can
+/// output, so removing them cannot corrupt text regardless of the (possibly
+/// unknown) output language. Kept deliberately conservative: anything that is a
+/// real word somewhere ("um" pt/de, "ha" es, "ah"/"eh" interjections, "mm"
+/// millimetres) belongs in the language-gated lists instead.
+const UNIVERSAL_FILLER_WORDS: &[&str] = &[
+    "uh", "uhm", "umm", "uhh", "uhhh", "ehh", "ehm", "ahm", "hmm", "hm", "mmm", "хм", "ммм",
+];
+
+/// Whether the next retained word opens a sentence.
+fn opens_sentence(kept: &str) -> bool {
+    kept.trim_end()
+        .chars()
+        .next_back()
+        .is_none_or(|c| matches!(c, '.' | '!' | '?' | '…'))
+}
+
 /// Returns filler words appropriate for the given language code.
 ///
 /// Some sounds are meaningful words in other languages (for example,
@@ -429,7 +481,11 @@ fn is_generated_hesitation_variant(text: &str, lang: &str) -> bool {
 }
 
 fn collect_builtin_filler_matches(ranges: &mut Vec<Range<usize>>, text: &str, lang: &str) {
-    let fillers = get_filler_words_for_language(lang);
+    let fillers: Vec<&str> = get_filler_words_for_language(lang)
+        .iter()
+        .copied()
+        .chain(UNIVERSAL_FILLER_WORDS.iter().copied())
+        .collect();
     let canonical_fillers: Vec<String> = fillers
         .iter()
         .map(|filler| canonical_sound_form(filler))
@@ -438,6 +494,15 @@ fn collect_builtin_filler_matches(ranges: &mut Vec<Range<usize>>, text: &str, la
     ranges.extend(FILLER_TOKEN_PATTERN.find_iter(text).filter_map(|matched| {
         let token = matched.as_str();
         if is_uppercase_acronym(token) {
+            return None;
+        }
+        if matches!(token.to_lowercase().as_str(), "mm" | "мм")
+            && text[..matched.start()]
+                .trim_end()
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_digit())
+        {
             return None;
         }
 
@@ -610,8 +675,23 @@ fn remove_ranges_with_boundary_cleanup(text: &str, mut ranges: Vec<Range<usize>>
 
     let mut filtered = text.to_string();
     for range in merged.into_iter().rev() {
+        let capital_owed = filtered[range.clone()].starts_with(char::is_uppercase)
+            && opens_sentence(&filtered[..range.start]);
+        let boundary = trim_horizontal_end(&filtered[..range.start]).len();
         filtered.replace_range(range.clone(), "");
         clean_removed_boundary(&mut filtered, range.start);
+        if capital_owed {
+            if let Some((offset, first)) = filtered[boundary..]
+                .char_indices()
+                .find(|(_, character)| character.is_alphanumeric())
+            {
+                let index = boundary + offset;
+                filtered.replace_range(
+                    index..index + first.len_utf8(),
+                    &first.to_uppercase().collect::<String>(),
+                );
+            }
+        }
     }
     filtered
 }
@@ -631,7 +711,7 @@ fn remove_ranges_with_boundary_cleanup(text: &str, mut ranges: Vec<Range<usize>>
 ///
 /// # Returns
 /// The filtered text with filler sounds removed and ordinary words preserved
-pub fn filter_transcription_output(
+fn filter_extended_filler_sounds(
     text: &str,
     lang: &str,
     custom_filler_words: &Option<Vec<String>>,
@@ -676,9 +756,44 @@ pub fn filter_transcription_output(
     filtered.trim().to_string()
 }
 
+/// Removes fillers and elongated hesitation sounds using the output language.
+pub fn remove_filler_words(
+    text: &str,
+    language: &OutputLanguageEvidence,
+    custom_filler_words: &Option<Vec<String>>,
+    enabled: bool,
+) -> String {
+    if !enabled {
+        return text.to_string();
+    }
+    filter_extended_filler_sounds(
+        text,
+        language.language().unwrap_or("auto"),
+        custom_filler_words,
+    )
+}
+
+/// Preserve intentional repetitions and line breaks, while trimming the output.
+pub fn normalize_transcription_output(text: &str) -> String {
+    text.trim().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exercise the complete cleanup sequence with an explicitly selected
+    /// language. Individual tests below predate the split between filler
+    /// removal and non-filler normalization.
+    fn filter_transcription_output(
+        text: &str,
+        language: &str,
+        custom_filler_words: &Option<Vec<String>>,
+    ) -> String {
+        let language = OutputLanguageEvidence::UserSelected(language.to_string());
+        let filtered = remove_filler_words(text, &language, custom_filler_words, true);
+        normalize_transcription_output(&filtered)
+    }
 
     #[test]
     fn test_apply_custom_words_exact_match() {
@@ -736,7 +851,7 @@ mod tests {
     fn test_filter_filler_words_case_insensitive() {
         let text = "UHM this is UH a test";
         let result = filter_transcription_output(text, "en", &None);
-        assert_eq!(result, "this is a test");
+        assert_eq!(result, "This is a test");
     }
 
     #[test]
@@ -764,7 +879,20 @@ mod tests {
     fn test_filter_combined() {
         let text = "  Uhm, so I was, uh, thinking about this  ";
         let result = filter_transcription_output(text, "en", &None);
-        assert_eq!(result, "so I was thinking about this");
+        assert_eq!(result, "So I was thinking about this");
+    }
+
+    #[test]
+    fn test_filter_leading_filler_keeps_sentence_capital() {
+        let result = filter_transcription_output("Um, so I think we should ship it.", "en", &None);
+        assert_eq!(result, "So I think we should ship it.");
+
+        let result = filter_transcription_output("That works. Um, let me check.", "en", &None);
+        assert_eq!(result, "That works. Let me check.");
+
+        // Mid-sentence there is no capital to hand over.
+        let result = filter_transcription_output("He said, Um, not today.", "en", &None);
+        assert_eq!(result, "He said not today.");
     }
 
     #[test]
@@ -772,6 +900,41 @@ mod tests {
         let text = "This is a completely normal sentence.";
         let result = filter_transcription_output(text, "en", &None);
         assert_eq!(result, "This is a completely normal sentence.");
+    }
+
+    #[test]
+    fn test_filter_preserves_repeated_partial_words() {
+        let text = "w wh wh wh wh wh wh wh wh wh why";
+        let result = filter_transcription_output(text, "en", &None);
+        assert_eq!(result, "w wh wh wh wh wh wh wh wh wh why");
+    }
+
+    #[test]
+    fn test_filter_preserves_repeated_short_words() {
+        let text = "I I I I think so so so so";
+        let result = filter_transcription_output(text, "en", &None);
+        assert_eq!(result, "I I I I think so so so so");
+    }
+
+    #[test]
+    fn test_filter_preserves_repeated_longer_words() {
+        let text = "Check data doc doc doc doc documentation.";
+        let result = filter_transcription_output(text, "en", &None);
+        assert_eq!(result, "Check data doc doc doc doc documentation.");
+    }
+
+    #[test]
+    fn test_filter_preserves_repeated_mixed_case_words() {
+        let text = "No NO no NO no";
+        let result = filter_transcription_output(text, "en", &None);
+        assert_eq!(result, "No NO no NO no");
+    }
+
+    #[test]
+    fn test_filter_stutter_preserves_two_repetitions() {
+        let text = "no no is fine";
+        let result = filter_transcription_output(text, "en", &None);
+        assert_eq!(result, "no no is fine");
     }
 
     #[test]
@@ -799,21 +962,21 @@ mod tests {
     fn test_filter_auto_detects_cyrillic_fillers() {
         let text = "ЭМ, это, э, должно работать, хм, всегда";
         let result = filter_transcription_output(text, "auto", &None);
-        assert_eq!(result, "это должно работать всегда");
+        assert_eq!(result, "Это должно работать всегда");
     }
 
     #[test]
     fn test_filter_canonicalizes_unseen_filler_renderings() {
         let text = "Эээээмммм, это ааааххх, пример ыыы и э-э-м";
         let result = filter_transcription_output(text, "auto", &None);
-        assert_eq!(result, "это пример и");
+        assert_eq!(result, "Это пример и");
     }
 
     #[test]
     fn test_filter_canonicalizes_unseen_english_renderings() {
         let text = "Uhhhhhhhh, this is ummmmmmmmm, still eeeerrrr fine";
         let result = filter_transcription_output(text, "en", &None);
-        assert_eq!(result, "this is still fine");
+        assert_eq!(result, "This is still fine");
     }
 
     #[test]
@@ -928,18 +1091,105 @@ mod tests {
     }
 
     #[test]
-    fn test_filter_unknown_language_uses_fallback() {
+    fn test_filter_unknown_language_still_removes_universal_fillers() {
         let text = "uh I think uhm this works";
         let result = filter_transcription_output(text, "xx", &None);
         assert_eq!(result, "I think this works");
     }
 
     #[test]
-    fn test_filter_fallback_does_not_remove_um() {
-        // Fallback (unknown language) should not remove "um" since it's a real word in some languages
+    fn test_filter_unknown_language_does_not_remove_um() {
         let text = "um I think this works";
         let result = filter_transcription_output(text, "xx", &None);
         assert_eq!(result, "um I think this works");
+    }
+
+    #[test]
+    fn test_filter_unknown_evidence_removes_universal_keeps_gated() {
+        let filtered = remove_filler_words(
+            "uhh bueno hmm creo que um ha llegado",
+            &OutputLanguageEvidence::Unknown,
+            &None,
+            true,
+        );
+        assert_eq!(
+            normalize_transcription_output(&filtered),
+            "bueno creo que um ha llegado"
+        );
+
+        let cyrillic = remove_filler_words(
+            "хм я думаю ммм это работает",
+            &OutputLanguageEvidence::Unknown,
+            &None,
+            true,
+        );
+        assert_eq!(
+            normalize_transcription_output(&cyrillic),
+            "я думаю это работает"
+        );
+    }
+
+    #[test]
+    fn test_filter_german_gated_fillers_require_evidence() {
+        let text = "äh ich glaube ähm das passt";
+
+        let unknown = remove_filler_words(text, &OutputLanguageEvidence::Unknown, &None, true);
+        assert_eq!(normalize_transcription_output(&unknown), text);
+
+        let result = filter_transcription_output(text, "de", &None);
+        assert_eq!(result, "ich glaube das passt");
+    }
+
+    #[test]
+    fn test_filter_preserves_millimetre_unit() {
+        // "mm" was removed from the filler lists because it eats units.
+        let text = "the screw is 5 mm long";
+        let result = filter_transcription_output(text, "en", &None);
+        assert_eq!(result, "the screw is 5 mm long");
+    }
+
+    #[test]
+    fn test_filter_detected_evidence_unlocks_gated_fillers() {
+        let model = remove_filler_words(
+            "um I think this works",
+            &OutputLanguageEvidence::ModelDetected("en".to_string()),
+            &None,
+            true,
+        );
+        assert_eq!(normalize_transcription_output(&model), "I think this works");
+
+        let text = remove_filler_words(
+            "euh je pense que ça marche",
+            &OutputLanguageEvidence::TextDetected("fr".to_string()),
+            &None,
+            true,
+        );
+        assert_eq!(
+            normalize_transcription_output(&text),
+            "je pense que ça marche"
+        );
+    }
+
+    #[test]
+    fn test_filter_master_toggle_disables_custom_and_builtin_removal() {
+        let text = "um customword I think";
+        let language = OutputLanguageEvidence::UserSelected("en".to_string());
+        let custom = Some(vec!["customword".to_string()]);
+
+        let result = remove_filler_words(text, &language, &custom, false);
+
+        assert_eq!(result, text);
+    }
+
+    #[test]
+    fn test_filter_custom_words_apply_without_language_evidence() {
+        let custom = Some(vec!["customword".to_string()]);
+        let text = "customword should be removed but um should remain";
+
+        let filtered = remove_filler_words(text, &OutputLanguageEvidence::Unknown, &custom, true);
+        let result = normalize_transcription_output(&filtered);
+
+        assert_eq!(result, "should be removed but um should remain");
     }
 
     #[test]
@@ -981,7 +1231,7 @@ mod tests {
         let text = "using Mac Book Pro";
         let custom_words = vec!["MacBook Pro".to_string()];
         let result = apply_custom_words(text, &custom_words, 0.5);
-        assert!(result.contains("MacBook"));
+        assert_eq!(result, "using MacBook Pro");
     }
 
     #[test]

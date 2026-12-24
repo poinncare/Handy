@@ -22,11 +22,7 @@ jobs:
         run: |
           VERSION=$(grep -o '"version": "[^"]*"' src-tauri/tauri.conf.json | cut -d'"' -f4)
           PRODUCT_NAME=$(grep -o '"productName": "[^"]*"' src-tauri/tauri.conf.json | cut -d'"' -f4)
-          if [[ "$GITHUB_REF_NAME" == "memory-training" ]]; then
-            RELEASE_TAG="v${VERSION}-memory-training"
-          else
-            RELEASE_TAG="v${VERSION}"
-          fi
+          RELEASE_TAG="v${VERSION}"
           echo "Application version from tauri.conf.json: $VERSION"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "release-tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
